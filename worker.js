@@ -1,0 +1,3 @@
+importScripts("wasm_exec.js");
+(async()=>{try{const go=new Go();const response=await fetch("ebbloop.wasm",{cache:"force-cache"});if(!response.ok)throw Error("HTTP "+response.status);const compiled=await WebAssembly.instantiate(await response.arrayBuffer(),go.importObject);go.run(compiled.instance).catch(e=>postMessage({type:"fatal",error:String(e)}));}catch(e){postMessage({type:"fatal",error:String(e)});}})();
+onmessage=(e)=>{if(e.data?.type!=="run")return;try{const output=JSON.parse(self.ebbloopRun(e.data.source));postMessage({type:"result",id:e.data.id,output});}catch(e){postMessage({type:"fatal",error:String(e)});}};
