@@ -1,0 +1,297 @@
+"use strict";
+const examples={
+ hello:'# Your first Ebbloop program\nlet name = "Ebbloop"\nprint("Hello, " + name)\nprint(2 + 3 * 4)\n',
+ csv:'# Paid orders from an inline CSV\nlet rows = csvDecode("Estado,Importe\\npagado,15\\npendiente,20\\npagado,29\\npagado,30")\nlet paid = filter(slice(rows, 1, len(rows)), fn(row) { row[0] == "pagado" })\nlet total = sum(for row in paid { parseInt(row[1]) })\nprint("Pagados: " + toText(len(paid)))\nprint("Total: " + toText(total) + " EUR")\n',
+ functions:'fn factorial(n: Int) -> Int {\n    return if n < 2 { 1 } else { n * factorial(n - 1) }\n}\n\nprint(factorial(6))\n',
+ collections:'fn prices(items: Dict[List[Int]]) -> List[Int] {\n    for price in items["games"] { price * 2 }\n}\nlet catalog = dict { "games": [5, 12, 20] }\nprint(jsonEncode(prices(catalog)))\n'
+,
+ bot:'let value = "!ping"\nprint(if value == "!ping" {"pong"} else {"ignored"})\n',
+ drawing:'let value = 5\nlet rows = for y in range(0,value) { if y == 2 {"#####"} else {"  #  "} }\nfor row in rows { print(row) }\n'
+};
+const $=id=>document.getElementById(id);
+const assetBase=new URL(".",document.currentScript.src);
+const buildID=assetBase.pathname.match(/\/assets\/([0-9a-f]{64})\/$/)?.[1];
+let offlineState="checking";
+function offlineLabel(){const labels={checking:["Preparando acceso sin conexión…","Preparing offline access…"],ready:["Disponible sin conexión","Available offline"],unavailable:["Acceso sin conexión no disponible","Offline access unavailable"],updateFailed:["Disponible sin conexión · actualización fallida; se conserva esta versión.","Available offline · update failed; keeping this version."],update:["Actualización lista: cierra las pestañas de Playground y vuelve a abrirlo.","Update ready: close Playground tabs and reopen."]};text($("offlineStatus"),...labels[offlineState]);}
+function setOfflineState(state){offlineState=state;offlineLabel();}
+async function probeOffline(goodState="ready"){if(!buildID||!navigator.serviceWorker?.controller){setOfflineState("unavailable");return;}const channel=new MessageChannel();const timer=setTimeout(()=>{channel.port1.close();setOfflineState("unavailable");},2000);channel.port1.onmessage=({data})=>{clearTimeout(timer);channel.port1.close();setOfflineState(data?.ready&&data.version===buildID?goodState:"unavailable");};navigator.serviceWorker.controller.postMessage({type:"offline-status",version:buildID},[channel.port2]);}
+async function setupOffline(){if(!buildID||!navigator.serviceWorker){setOfflineState("unavailable");return;}try{navigator.serviceWorker.addEventListener("controllerchange",()=>probeOffline());const scope=new URL("../../",assetBase);const existing=await navigator.serviceWorker.getRegistration(scope);const registration=existing?.scope===scope.href?existing:await navigator.serviceWorker.register(new URL("sw.js",scope),{updateViaCache:"none"});const observe=()=>{const installing=registration.installing;if(installing)installing.addEventListener("statechange",()=>{if(installing.state==="redundant"){if(navigator.serviceWorker.controller)probeOffline("updateFailed");else setOfflineState("unavailable");}if(installing.state==="installed"&&navigator.serviceWorker.controller)setOfflineState("update");});};registration.addEventListener("updatefound",observe);observe();if(existing===registration&&navigator.onLine)registration.update().catch(()=>{});if(registration.waiting&&navigator.serviceWorker.controller){setOfflineState("update");return;}if(navigator.serviceWorker.controller)await probeOffline();else if(!registration.installing&&!registration.active)setOfflineState("unavailable"); }catch{if(navigator.serviceWorker?.controller)await probeOffline();else setOfflineState("unavailable");}}
+let lang="es",worker=null,ready=false,active=false,timer=null,seq=0,revision=0,submitted=0,issue=null,lastValue="",resultState="ready",started=0,snapshot=null;
+try{lang=localStorage.getItem("ebbloop-language")==="en"?"en":"es";}catch{}
+const tr=(a,b)=>lang==="es"?a:b;
+const code=$("code"),output=$("output"),run=$("run"),stop=$("stop"),status=$("runtimeStatus");
+const modules=new Map();let moduleActive="",moduleRevision=0;const moduleSource=$("moduleSource");
+function text(el,es,en){el.textContent=tr(es,en);}
+function updateStatus(state){status.dataset.state=state;text(status.querySelector("span"),...({loading:["Preparando motor…","Loading engine…"],ready:["Motor listo","Engine ready"],error:["Motor no disponible","Engine unavailable"]}[state]));}
+const labels={ready:["Listo · Pulsa Ejecutar","Ready · Press Run"],running:["Ejecutando…","Running…"],passed:["Ejecución correcta","Execution succeeded"],failed:["No se pudo ejecutar","Execution failed"],changed:["Código modificado · Ejecuta de nuevo","Code changed · Run again"],cancelled:["Ejecución cancelada","Execution cancelled"],timeout:["Límite alcanzado","Limit reached"],copied:["Código copiado","Code copied"],copy:["Pulsa Ctrl+C","Press Ctrl+C"]};
+const kinds={syntax:["Error de sintaxis","Syntax error"],semantic:["Error de tipos o nombres","Type or name error"],runtime:["Error de ejecución","Runtime error"],import:["Importación no disponible · Revisa los módulos locales","Import unavailable · Check local modules"],host:["Función de escritorio · Disponible en Studio","Desktop feature · Available in Studio"],input:["Entrada no válida","Invalid input"],timeout:["Tiempo agotado","Time limit"],cancelled:["Cancelado","Cancelled"],internal:["Error del motor","Engine error"]};
+function result(s){resultState=s;text($("resultStatus"),...labels[s]);}
+function snapshotUI(){const time=$("resultTime"),download=$("downloadResult");time.hidden=download.hidden=!snapshot;time.textContent=snapshot?`${snapshot.elapsedMs} ms · ${tr("respuesta","response")}`:"";}
+function clearSnapshot(){snapshot=null;snapshotUI();}
+$("downloadResult").addEventListener("click",()=>{if(!snapshot||snapshot.revision!==revision||active)return;const data={format:"ebbloop-playground-result-v1",elapsedMs:snapshot.elapsedMs,result:snapshot.result};const href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+"\n"],{type:"application/json"}));const a=document.createElement("a");a.href=href;a.download="ebbloop-result.json";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);});
+function diagnostic(){const box=$("diagnostic"),jump=$("jump"),kind=$("diagnosticKind");box.hidden=!issue;jump.hidden=true;code.setAttribute("aria-invalid","false");moduleSource.setAttribute("aria-invalid","false");if(!issue){kind.textContent="";return;}let message=tr(...(kinds[issue.kind]||kinds.internal));if(position(issue)!==null){jump.hidden=false;if(issue.file&&issue.file!=="main.ebb"){if(issue.file===moduleActive)moduleSource.setAttribute("aria-invalid","true");}else code.setAttribute("aria-invalid","true");const location=tr(`Línea ${issue.line}, columna ${issue.column}`,`Line ${issue.line}, column ${issue.column}`);message+=` · ${issue.file?issue.file+" · ":""}${location}`;jump.textContent=issue.file&&issue.file!=="main.ebb"?tr(`Ir a ${issue.file}:${issue.line}`,`Go to ${issue.file}:${issue.line}`):tr(`Ir a línea ${issue.line}, columna ${issue.column}`,`Go to line ${issue.line}, column ${issue.column}`);}kind.textContent=message;}
+// Go positions count Unicode code points; textarea offsets count UTF-16 units.
+function position(d){if(!d||d.revision!==revision||!Number.isInteger(d.line)||!Number.isInteger(d.column)||d.line<1||d.column<1)return null;const source=d.file&&d.file!=="main.ebb"?modules.get(d.file):code.value;if(typeof source!=="string")return null;const rows=source.split("\n");if(d.line>rows.length)return null;let offset=0;for(let i=0;i<d.line-1;i++)offset+=rows[i].length+1;let row=rows[d.line-1];if(d.line===1&&row.startsWith("\uFEFF")){offset++;row=row.slice(1);}const chars=Array.from(row);if(d.column>chars.length+1)return null;for(let i=0;i<d.column-1;i++)offset+=chars[i].length;return [offset,offset+(chars[d.column-1]?.length||0)];}
+$("jump").addEventListener("click",()=>{const p=position(issue);if(!p)return;let target=code;if(issue.file&&issue.file!=="main.ebb"){moduleActive=issue.file;renderModules();diagnostic();target=moduleSource;}target.focus();target.setSelectionRange(...p);const h=parseFloat(getComputedStyle(target).lineHeight);target.scrollTop=Math.max(0,(issue.line-2)*h);if(target===code)$("numbers").scrollTop=code.scrollTop;});
+// Local literal search is bounded by the same source and project byte limits
+// as execution. Normalize CRLF for textarea offsets; labels count code points.
+function searchProjectSources(sources,query){
+ const report={matches:[],limited:false,invalid:false};
+ if(typeof query!=="string"||Array.from(query).length>128||/[\r\n]/.test(query)){report.invalid=true;return report;}
+ if(!query)return report;
+ let size=0;
+ for(const [,source] of sources){
+  if(typeof source!=="string"||source.length>8192){report.invalid=true;return report;}
+  const bytes=new TextEncoder().encode(source).length;
+  size+=bytes;
+  if(bytes>8192||size>32768){report.invalid=true;return report;}
+ }
+ for(const [file,original] of sources){
+  const source=original.replace(/\r\n?/g,"\n");
+  for(let at=source.indexOf(query);at>=0;at=source.indexOf(query,at+query.length)){
+   if(report.matches.length===100){report.limited=true;return report;}
+   const lines=source.slice(0,at).split("\n");
+   const column=Array.from(lines[lines.length-1]).length+1;
+   report.matches.push({file,line:lines.length,column,start:at,end:at+query.length});
+  }
+ }
+ return report;
+}
+function renderProjectSearch(){
+ const input=$("projectSearch"),list=$("projectSearchResults"),state=$("projectSearchState");
+ const query=input.value, stamp=revision;
+ list.replaceChildren();list.hidden=true;list.setAttribute("aria-label",tr("Coincidencias","Matches"));
+ if(!query){text(state,"Escribe texto para buscar en el proyecto.","Enter text to search the project.");return;}
+ const files=[["main.ebb",code.value],...[...modules.keys()].sort().map(name=>[name,modules.get(name)])];
+ const report=searchProjectSources(files,query);
+ if(report.invalid){text(state,"Búsqueda fuera de los límites de código o consulta.","Source or query exceeds search limits.");return;}
+ const n=report.matches.length+(report.limited?"+":"");
+ text(state,n+" coincidencias · distingue mayúsculas",n+" matches · case-sensitive");
+ for(const match of report.matches){
+  const item=document.createElement("li"),button=document.createElement("button");
+  button.type="button";button.className="quiet";button.textContent=match.file+":"+match.line+":"+match.column;
+  button.addEventListener("click",()=>{
+   if(stamp!==revision||input.value!==query){renderProjectSearch();return;}
+   let target=code;
+   if(match.file!=="main.ebb"){
+    if(!modules.has(match.file))return;
+    moduleActive=match.file;renderModules();diagnostic();target=moduleSource;
+   }
+   if(target.value.slice(match.start,match.end)!==query){renderProjectSearch();return;}
+   target.focus();target.setSelectionRange(match.start,match.end);
+   const h=parseFloat(getComputedStyle(target).lineHeight);target.scrollTop=Math.max(0,(match.line-2)*h);
+   if(target===code)$("numbers").scrollTop=code.scrollTop;
+  });
+  item.append(button);list.append(item);
+ }
+ list.hidden=report.matches.length===0;
+}
+$("projectSearch").disabled=false;
+$("projectSearch").addEventListener("input",renderProjectSearch);
+function changed(){if(code.value!==lastValue){lastValue=code.value;revision++;invalidateOutline();renderProjectSearch();resetShare();issue=null;diagnostic();clearSnapshot();log("›");result("changed");if(activeLesson)setLessonState("pending");}sync();renderModuleStatus();formatButtons();}
+function locale(){
+ document.documentElement.lang=lang;$("language").textContent=lang==="es"?"EN":"ES";$("language").setAttribute("aria-label",tr("Cambiar a inglés","Switch to Spanish"));code.setAttribute("aria-label",tr("Código Ebbloop","Ebbloop code"));$("editorScale").setAttribute("aria-label",tr("Tamaño del código","Code size"));$("examples").setAttribute("aria-label",tr("Ejemplos","Examples"));$("shareText").setAttribute("aria-label",tr("Enlace de código","Code link"));
+ for(const el of document.querySelectorAll("[data-es]")){let t=el.dataset[lang];if(t.includes("<br>")){const parts=t.split("<br>");el.replaceChildren(document.createTextNode(parts[0]),document.createElement("br"),document.createTextNode(parts[1]));}else el.textContent=t;}
+ $("examples").options[0].textContent=tr("Hola, Ebbloop","Hello, Ebbloop");
+ $("examples").options[2].textContent=tr("Funciones","Functions");
+ $("examples").options[3].textContent=tr("Colecciones","Collections");$("examples").options[4].textContent=tr("Bot simulado","Simulated bot");$("examples").options[5].textContent=tr("Dibujo de texto","Text drawing");renderLesson();updateStatus(ready?"ready":status.dataset.state||"loading");result(resultState);diagnostic();snapshotUI();offlineLabel();dataLabel();metricsLabel();renderModuleStatus();renderProjectSearch();
+}
+function sync(){const n=Math.min(8193,code.value.split("\n").length);$("numbers").textContent=Array.from({length:n},(_,i)=>i+1).join("\n");$("numbers").scrollTop=code.scrollTop;$("counter").textContent=new TextEncoder().encode(code.value).length+" / 8192 bytes";}
+const lessons={
+ total:{starter:'let prices = [15,29,30]\n# Print the total\nprint(0)\n',goal:["Imprime el total de los tres pedidos: 74.","Print the total of the three orders: 74."],expected:["74"]},
+ double:{starter:'fn double(n: Int) -> Int { n }\n# Return twice the input\nprint(double(21))\n',goal:["Haz que la salida sea 42.","Make the output 42."],expected:["42"]}
+};
+let activeLesson=null,lessonState="none";
+const lessonLabels={none:["",""],pending:["Edita el código y ejecútalo para comprobar el resultado.","Edit and run your code to check the result."],passed:["¡Reto completado! Tu resultado es correcto.","Challenge complete! Your result is correct."],retry:["Todavía no coincide. Prueba otra solución.","Not quite. Try another solution."],error:["Corrige el error del programa y vuelve a ejecutar.","Fix the program error and run again."]};
+function renderLesson(){const goal=$("lessonGoal");goal.hidden=!activeLesson;$("leaveLesson").hidden=!activeLesson;if(activeLesson)text(goal,...lessons[activeLesson].goal);else goal.textContent="";text($("lessonFeedback"),...lessonLabels[lessonState]);}
+function setLessonState(state){lessonState=state;renderLesson();}
+function lessonResult(r){if(!activeLesson)return;const expected=lessons[activeLesson].expected;setLessonState(r.status!=="ok"?"error":!r.truncated&&r.lines.length===expected.length&&r.lines.every((v,i)=>v===expected[i])?"passed":"retry");}
+$("loadLesson").addEventListener("click",()=>{const id=$("lesson").value;if(!lessons[id])return;activeLesson=id;code.value=lessons[id].starter;changed();setLessonState("pending");code.focus();});
+$("leaveLesson").addEventListener("click",()=>{activeLesson=null;setLessonState("none");$("loadLesson").focus();});
+function loadExample(){activeLesson=null;setLessonState("none");code.value=examples[$("examples").value];changed();}
+function log(message,err=false){output.textContent=message;output.classList.toggle("error",err);}
+function busy(b){active=b;run.disabled=b||!ready;stop.hidden=!b;}
+function init(){
+ if(worker)worker.terminate();worker=null;ready=false;busy(false);updateStatus("loading");clearTimeout(timer);
+ try{if(typeof Worker!=="function"||typeof WebAssembly!=="object"||typeof WebAssembly.instantiate!=="function")throw Error("unsupported");worker=new Worker(new URL("worker.js",assetBase));}catch{updateStatus("error");issue=null;diagnostic();clearSnapshot();result("failed");log(tr("Este navegador no permite ejecutar WebAssembly. Puedes editar y descargar el código o usar Ebbloop Studio.","This browser cannot run WebAssembly. You can still edit and download your code or use Ebbloop Studio."),true);return;}const current=worker;
+ clearTimeout(timer);timer=setTimeout(()=>{if(worker===current&&!ready){worker.terminate();updateStatus("error");issue=null;diagnostic();clearSnapshot();result("failed");log(tr("No se pudo cargar el intérprete. Recarga la página.","Could not load the interpreter. Reload the page."),true);}},25000);
+ worker.onmessage=({data})=>{if(worker!==current)return;if(data.type==="ready"){clearTimeout(timer);ready=true;busy(false);updateStatus("ready");return;}
+ if(data.type==="result"&&data.id===seq&&active){clearTimeout(timer);busy(false);if(submitted!==revision){issue=null;diagnostic();log("›");result("changed");return;}const r=data.output;snapshot={revision,elapsedMs:Math.round(performance.now()-started),result:r};recordMetric(r.status==="ok"?"ok":"error",snapshot.elapsedMs);snapshotUI();lessonResult(r);if(r.status==="ok"){issue=null;diagnostic();log(r.lines.map(v=>"› "+v).join("\n")+(r.truncated?"\n…":""));result("passed");}else{issue={kind:r.kind,line:r.line,column:r.column,file:r.file,revision};diagnostic();log(r.error||"Error",true);result("failed");}return;}
+ if(data.type==="fatal"){clearTimeout(timer);ready=false;busy(false);updateStatus("error");issue=null;diagnostic();clearSnapshot();result("failed");log(tr("Error del motor: ","Engine error: ")+data.error,true);}
+ };worker.onerror=()=>{clearTimeout(timer);ready=false;busy(false);updateStatus("error");issue=null;diagnostic();clearSnapshot();result("failed");log(tr("No se pudo ejecutar el motor.","Engine error."),true);};
+}
+function execute(){if(!ready||active)return;const source=code.value;issue=null;diagnostic();clearSnapshot();if(new TextEncoder().encode(source).length>8192||!source.trim()){log(tr("Introduce entre 1 y 8192 bytes de código.","Enter between 1 and 8192 bytes of code."),true);result("failed");return;}if(modules.size&&([...modules.values()].some(s=>!s.trim()||moduleSize(s)>8192)||moduleSize(source)+[...modules.values()].reduce((n,s)=>n+moduleSize(s),0)>32768)){log(tr("Módulo vacío o proyecto fuera del límite de 32 KiB.","Empty module or project exceeds the 32 KiB limit."),true);result("failed");return;}submitted=revision;if(activeLesson)setLessonState("pending");started=performance.now();busy(true);result("running");log(tr("Ejecutando…","Running…"));const id=++seq;metricEligible=metricsConsentCurrent();worker.postMessage({type:"run",id,source,...(modules.size?{modules:JSON.stringify([...modules])}:{}),...(selectedData===null?{}:{input:selectedData})});timer=setTimeout(()=>{if(active&&seq===id){log(tr("Tiempo de ejecución agotado.","Execution timed out."),true);result("timeout");if(submitted===revision)recordMetric("timeout",Math.round(performance.now()-started));init();}},5000);}
+const editorScale=$("editorScale");
+const applyScale=()=>{const v=editorScale.value;if(!["100","125","150","200"].includes(v))return;document.querySelector(".workspace").setAttribute("data-code-scale",v);sync();};
+editorScale.addEventListener("change",applyScale);
+$("language").addEventListener("click",()=>{lang=lang==="es"?"en":"es";try{localStorage.setItem("ebbloop-language",lang);}catch{}locale();});
+$("examples").addEventListener("change",loadExample);$("reset").addEventListener("click",loadExample);
+$("copy").addEventListener("click",async()=>{try{await navigator.clipboard.writeText(code.value);result("copied");}catch{code.select();result("copy");}});
+code.addEventListener("input",changed);code.addEventListener("scroll",()=>{$("numbers").scrollTop=code.scrollTop;});code.addEventListener("keydown",ev=>{if((ev.ctrlKey||ev.metaKey)&&ev.key==="Enter"){ev.preventDefault();execute();}});
+run.addEventListener("click",execute);stop.addEventListener("click",()=>{if(active){clearTimeout(timer);log(tr("Ejecución cancelada.","Execution cancelled."));issue=null;diagnostic();result("cancelled");if(submitted===revision)recordMetric("cancelled",Math.round(performance.now()-started));init();}});
+let metricEligible=false;
+const metricsKey="ebbloop-opt-in-aggregate-v1";
+const freshMetrics=()=>({format:"ebbloop-local-metrics-v1",ok:0,error:0,timeout:0,cancelled:0,fast:0,slow:0});
+function readMetrics(){try{
+ const raw=localStorage.getItem(metricsKey);if(!raw||raw.length>512)return null;
+ const v=JSON.parse(raw);const keys=["ok","error","timeout","cancelled","fast","slow"];
+ if(!v||v.format!=="ebbloop-local-metrics-v1"||Object.keys(v).length!==7||keys.some(k=>!Number.isSafeInteger(v[k])||v[k]<0||v[k]>1000000))return null;
+ if(v.ok+v.error+v.timeout+v.cancelled!==v.fast+v.slow||v.fast+v.slow>1000000)return null;
+ return v;
+ }catch{return null;}}
+function metricsConsentCurrent(){return $("metricsConsent").checked&&readMetrics()!==null;}
+function metricsLabel(){const v=readMetrics();$("metricsConsent").checked=v!==null;$("metricsExport").disabled=v===null;
+ const total=v?v.ok+v.error+v.timeout+v.cancelled:0;
+ text($("metricsState"),v?total+" ejecuciones · "+v.ok+" correctas · "+v.fast+" rápidas":"Desactivadas",v?total+" runs · "+v.ok+" successful · "+v.fast+" fast":"Disabled");}
+function recordMetric(kind,elapsed){if(!metricEligible)return;metricEligible=false;const v=readMetrics();
+ if(!v||!$("metricsConsent").checked||v.fast+v.slow>=1000000)return;
+ v[kind]++;v[elapsed<250?"fast":"slow"]++;
+ try{localStorage.setItem(metricsKey,JSON.stringify(v));}catch{}
+ metricsLabel();
+}
+$("metricsConsent").addEventListener("change",()=>{metricEligible=false;
+ try{if($("metricsConsent").checked){if(!readMetrics())localStorage.setItem(metricsKey,JSON.stringify(freshMetrics()));}else{localStorage.removeItem(metricsKey);}}catch{}
+ metricsLabel();});
+$("metricsClear").addEventListener("click",()=>{metricEligible=false;try{localStorage.removeItem(metricsKey);}catch{}metricsLabel();});
+$("metricsExport").addEventListener("click",()=>{const v=readMetrics();if(!v)return;const href=URL.createObjectURL(new Blob([JSON.stringify(v,null,2)+"\n"],{type:"application/json"}));const a=document.createElement("a");a.href=href;a.download="ebbloop-local-metrics.json";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);});
+window.addEventListener("storage",e=>{if(e.key===metricsKey||e.key===null){metricEligible=false;metricsLabel();}});
+let selectedData=null,dataRevision=0,sourceRevision=0;
+const draftKey="ebbloop-opt-in-source-draft-v1";
+const encodeSource=str=>{const bytes=new TextEncoder().encode(str);if(bytes.length<1||bytes.length>8192||!str.trim())throw Error("size");return bytes;};
+function resetShare(){$("shareConsent").checked=false;$("shareSource").disabled=true;$("shareText").hidden=true;$("shareText").value="";}
+function localMessage(es,en){text($("localState"),es,en);}
+function dataChanged(){revision++;invalidateOutline();renderProjectSearch();issue=null;diagnostic();clearSnapshot();log("›");result("changed");formatButtons();}
+function dataLabel(){text($("dataState"),selectedData===null?"Sin datos":new TextEncoder().encode(selectedData).length+" bytes · local",selectedData===null?"No data":new TextEncoder().encode(selectedData).length+" bytes · local");}
+async function selectedText(file,limit){if(!file||file.size<1||file.size>limit)throw Error("size");const bytes=await file.arrayBuffer();if(bytes.byteLength>limit)throw Error("size");return new TextDecoder("utf-8",{fatal:true}).decode(bytes);}
+$("dataFile").addEventListener("change",async()=>{const token=++dataRevision;selectedData=null;$("dataFile").setAttribute("aria-invalid","false");dataChanged();dataLabel();const file=$("dataFile").files[0];try{if(!file||!/\.(csv|json)$/i.test(file.name))throw Error("extension");const value=await selectedText(file,4096);if(token!==dataRevision)return;selectedData=value;dataChanged();dataLabel();}catch{if(token!==dataRevision)return;$("dataFile").value="";$("dataFile").setAttribute("aria-invalid","true");localMessage("CSV/JSON UTF-8 de 1 a 4096 bytes requerido.","Choose a 1–4096 byte UTF-8 CSV/JSON.");}});
+$("clearData").addEventListener("click",()=>{dataRevision++;selectedData=null;$("dataFile").value="";$("dataFile").setAttribute("aria-invalid","false");dataChanged();dataLabel();localMessage("Datos eliminados.","Data cleared.");});
+$("sourceFile").addEventListener("change",()=>{sourceRevision++;});
+$("loadSource").addEventListener("click",async()=>{const token=++sourceRevision, old=revision,file=$("sourceFile").files[0];try{if(!file||!/\.ebb$/i.test(file.name))throw Error("extension");const value=await selectedText(file,8192);encodeSource(value);if(token!==sourceRevision||old!==revision)return;code.value=value;changed();localMessage("Código cargado. No se ha ejecutado.","Code loaded. Not executed.");}catch{localMessage("Archivo .ebb UTF-8 no válido.","Invalid UTF-8 .ebb file.");}});
+$("saveSource").addEventListener("click",()=>{try{encodeSource(code.value);const href=URL.createObjectURL(new Blob([code.value],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=href;a.download="main.ebb";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);localMessage("Código descargado.","Source downloaded.");}catch{localMessage("Código vacío o demasiado largo.","Empty or oversized source.");}});
+$("saveDraft").addEventListener("click",()=>{try{encodeSource(code.value);localStorage.setItem(draftKey,code.value);localMessage("Borrador guardado en este navegador.","Draft saved in this browser.");}catch(error){if(error?.name==="QuotaExceededError"){localMessage("Almacenamiento lleno. Descarga el archivo .ebb para conservar tu código.","Storage is full. Download the .ebb file to keep your code.");}else{localMessage("No se pudo guardar el borrador. Puedes descargar el archivo .ebb.","Could not save draft. You can download the .ebb file.");}}});
+$("restoreDraft").addEventListener("click",()=>{try{const value=localStorage.getItem(draftKey);if(value===null)throw Error("missing");encodeSource(value);code.value=value;changed();localMessage("Borrador recuperado, sin ejecutar.","Draft restored, not executed.");}catch{localMessage("No hay borrador válido.","No valid draft.");}});
+$("clearDraft").addEventListener("click",()=>{try{localStorage.removeItem(draftKey);localMessage("Borrador eliminado.","Draft deleted.");}catch{localMessage("No se pudo borrar el borrador.","Could not delete draft.");}});
+function linkPayload(str){const bytes=encodeSource(str);return btoa(String.fromCharCode(...bytes)).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");}
+function decodeLink(hash){if(hash.length>10930||!/^#ebb=[A-Za-z0-9_-]+$/.test(hash))throw Error("format");const token=hash.slice(5);const bytes=Uint8Array.from(atob(token.replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));const value=new TextDecoder("utf-8",{fatal:true}).decode(bytes);encodeSource(value);if(linkPayload(value)!==token)throw Error("canonical");return value;}
+$("shareConsent").addEventListener("change",()=>{$("shareSource").disabled=!$("shareConsent").checked;if(!$("shareConsent").checked){$("shareText").hidden=true;$("shareText").value="";}});
+$("shareSource").addEventListener("click",async()=>{if(!$("shareConsent").checked)return;if(modules.size){localMessage("Los enlaces solo permiten main.ebb. Descarga los módulos por separado.","Links only support main.ebb. Download the modules separately.");return;}try{const source=code.value;if(/(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:password|api[_-]?key|token|secret)\s*[:=]\s*["'][^"']+)/i.test(source))throw Error("possible secret");const url=new URL(location.href);url.search="";url.hash="ebb="+linkPayload(source);$("shareText").value=url.href;$("shareText").hidden=false;try{await navigator.clipboard.writeText(url.href);localMessage("Enlace copiado. Revisa antes de enviarlo.","Link copied. Review before sending.");}catch{$("shareText").focus();$("shareText").select();localMessage("Copia el enlace seleccionado.","Copy the selected link.");}}catch{localMessage("Código inválido o posible secreto; no se creó el enlace.","Invalid source or possible secret; no link created.");}});
+function updateLink(){$("loadLink").hidden=!location.hash.startsWith("#ebb=");}
+$("loadLink").addEventListener("click",()=>{try{const value=decodeLink(location.hash);code.value=value;changed();history.replaceState(null,"",location.pathname+location.search);updateLink();localMessage("Código del enlace cargado. No se ha ejecutado.","Linked code loaded. Not executed.");}catch{localMessage("Enlace de código no válido.","Invalid code link.");}});
+window.addEventListener("hashchange",updateLink);
+
+const moduleSize=s=>new TextEncoder().encode(s).length;
+function validModuleName(n){return /^[A-Za-z][A-Za-z0-9_-]{0,43}\.ebb$/.test(n)&&n.toLowerCase()!=="main.ebb";}
+function renderModuleStatus(){const size=moduleSize(code.value)+[...modules.values()].reduce((n,s)=>n+moduleSize(s),0);text($("moduleState"),`${modules.size}/7 módulos · ${size}/32768 bytes`,`${modules.size}/7 modules · ${size}/32768 bytes`);}
+function renderModules(){
+ const select=$("moduleSelect");select.replaceChildren();for(const name of modules.keys()){const opt=document.createElement("option");opt.value=name;opt.textContent=name;select.append(opt);}
+ if(!modules.has(moduleActive))moduleActive=modules.keys().next().value||"";
+ select.value=moduleActive;moduleSource.value=modules.get(moduleActive)||"";select.disabled=!moduleActive;moduleSource.disabled=!moduleActive;$("moduleRemove").disabled=!moduleActive;$("moduleDownload").disabled=!moduleActive;$("moduleAdd").disabled=modules.size>=7;renderModuleStatus();formatButtons();
+}
+function changedModules(){moduleRevision++;revision++;invalidateOutline();renderProjectSearch();resetShare();issue=null;diagnostic();clearSnapshot();log("›");result("changed");if(activeLesson)setLessonState("pending");renderModuleStatus();formatButtons();}
+function moduleMessage(es,en){text($("moduleState"),es,en);}
+$("moduleSelect").addEventListener("change",()=>{moduleActive=$("moduleSelect").value;renderModules();diagnostic();});
+$("moduleSource").addEventListener("input",()=>{if(!modules.has(moduleActive))return;modules.set(moduleActive,moduleSource.value);changedModules();});
+$("moduleAdd").addEventListener("click",()=>{const n=$("moduleName").value.trim();if(modules.size>=7||!validModuleName(n)||[...modules.keys()].some(k=>k.toLowerCase()===n.toLowerCase())){moduleMessage("Nombre no válido, repetido o límite de módulos.","Invalid or duplicate name, or module limit.");return;}modules.set(n,"export let value = 42\n");moduleActive=n;changedModules();renderModules();moduleSource.focus();});
+$("moduleRemove").addEventListener("click",()=>{if(!modules.has(moduleActive))return;modules.delete(moduleActive);changedModules();renderModules();});
+$("moduleDownload").addEventListener("click",()=>{if(!modules.has(moduleActive))return;try{encodeSource(modules.get(moduleActive));const href=URL.createObjectURL(new Blob([modules.get(moduleActive)],{type:"text/plain;charset=utf-8"}));const a=document.createElement("a");a.href=href;a.download=moduleActive;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);}catch{moduleMessage("El módulo está vacío o supera el límite.","Module is empty or oversized.");}});
+$("moduleImport").addEventListener("change",async()=>{const files=Array.from($("moduleImport").files);$("moduleImport").value="";const token=++moduleRevision;try{
+ if(!files.length||files.length+modules.size>7)throw Error("limit");
+ const entries=[],seen=new Set([...modules.keys()].map(n=>n.toLowerCase()));
+ for(const f of files){if(!validModuleName(f.name)||seen.has(f.name.toLowerCase()))throw Error("name");seen.add(f.name.toLowerCase());const source=await selectedText(f,8192);encodeSource(source);entries.push([f.name,source]);}
+ if(token!==moduleRevision)return;
+ for(const [name,source] of entries)modules.set(name,source);moduleActive=entries[0][0];changedModules();renderModules();
+ }catch{if(token===moduleRevision)moduleMessage("Archivos no válidos, nombres repetidos o límite superado.","Invalid or duplicate files, or module limit exceeded.");}});
+
+
+const archiveTag="ebbloop-playground-project-v1";
+let archiveRevision=0;
+function archiveMessage(es,en){const el=$("projectState");el.dataset.es=es;el.dataset.en=en;text(el,es,en);}
+function validateArchive(value){
+ if(!Array.isArray(value)||value.length!==3||value[0]!==archiveTag||typeof value[1]!=="string"||!Array.isArray(value[2])||value[2].length>7)throw Error("format");
+ encodeSource(value[1]);let size=moduleSize(value[1]);const seen=new Set(),entries=[];
+ for(const pair of value[2]){
+  if(!Array.isArray(pair)||pair.length!==2||typeof pair[0]!=="string"||typeof pair[1]!=="string"||!validModuleName(pair[0])||seen.has(pair[0].toLowerCase()))throw Error("module");
+  seen.add(pair[0].toLowerCase());encodeSource(pair[1]);size+=moduleSize(pair[1]);if(size>32768)throw Error("size");entries.push([pair[0],pair[1]]);
+ }
+ return [archiveTag,value[1],entries];
+}
+$("saveProject").addEventListener("click",()=>{try{
+ const snapshot=validateArchive([archiveTag,code.value,[...modules]]);
+ const href=URL.createObjectURL(new Blob([JSON.stringify(snapshot,null,2)+"\n"],{type:"application/json"}));
+ const a=document.createElement("a");a.href=href;a.download="project.ebbproject.json";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);
+ archiveMessage("Proyecto descargado. Solo código y módulos locales.","Project downloaded. Local source and modules only.");
+ }catch{archiveMessage("No se pudo guardar: revisa los nombres, módulos vacíos y límites de archivo.","Cannot save: check names, empty modules and file limits.");}});
+$("projectFile").addEventListener("change",()=>{archiveRevision++;});
+$("loadProject").addEventListener("click",async()=>{
+ const token=++archiveRevision,old=revision,oldModules=moduleRevision,file=$("projectFile").files[0];
+ try{
+  if(!file||!/\.json$/i.test(file.name))throw Error("file");
+  const parsed=validateArchive(JSON.parse(await selectedText(file,256*1024)));
+  if(token!==archiveRevision||old!==revision||oldModules!==moduleRevision)return;
+  // Replace only after the entire file has been validated. No code executes.
+  modules.clear();for(const [name,source] of parsed[2])modules.set(name,source);
+  moduleActive=modules.keys().next().value||"";activeLesson=null;setLessonState("none");
+  dataRevision++;selectedData=null;$("dataFile").value="";$("dataFile").setAttribute("aria-invalid","false");dataLabel();
+  code.value=parsed[1];lastValue=code.value;changedModules();sync();renderModules();$("projectFile").value="";
+  archiveMessage("Proyecto cargado, sin ejecutar. Datos externos eliminados.","Project loaded, not executed. External data cleared.");
+ }catch{if(token===archiveRevision)archiveMessage("Proyecto no válido. No se ha modificado el editor.","Invalid project. The editor has not changed.");}
+});
+
+// Format one editor buffer in an isolated worker, without execution or telemetry.
+let formatJob=null, formatSeq=0;
+const formatUndo={main:null,module:null};
+function formatMessage(kind,es,en){const el=$(kind==="main"?"formatMainState":"formatModuleState");el.hidden=false;el.dataset.es=es;el.dataset.en=en;text(el,es,en);}
+function formatTarget(kind){return kind==="main"?"main.ebb":moduleActive;}
+function formatValue(kind){return kind==="main"?code.value:modules.get(moduleActive);}
+function formatButtons(){
+ for(const kind of ["main","module"]){const suffix=kind==="main"?"Main":"Module",undo=formatUndo[kind];$("format"+suffix).disabled=!!formatJob||(kind==="module"&&!moduleActive);$("undoFormat"+suffix).hidden=!undo||undo.file!==formatTarget(kind)||undo.revision!==revision||undo.after!==formatValue(kind);}
+}
+function setFormatted(kind,value){if(kind==="main"){code.value=value;changed();code.focus();}else{modules.set(moduleActive,value);moduleSource.value=value;changedModules();moduleSource.focus();}}
+function projectFits(kind,value){const amount=moduleSize(kind==="main"?value:code.value)+[...modules].reduce((sum,[name,source])=>sum+moduleSize(kind==="module"&&name===moduleActive?value:source),0);return amount<=32768;}
+function requestFormat(kind){
+ if(formatJob)return;
+ const source=formatValue(kind);if(typeof source!=="string"||!source.trim()||moduleSize(source)>8192){formatMessage(kind,"Código vacío o fuera del límite.","Empty source or source exceeds the limit.");return;}
+ const file=formatTarget(kind),stamp=revision,id=++formatSeq;let w;
+ try{w=new Worker(new URL("worker.js",assetBase));}catch{formatMessage(kind,"No se pudo iniciar el formateador.","Could not start formatter.");return;}
+ const finish=()=>{if(formatJob?.id!==id)return false;clearTimeout(formatJob.timer);w.terminate();formatJob=null;formatButtons();return true;};
+ const fail=()=>{if(finish())formatMessage(kind,"No se pudo formatear el código.","Could not format the source.");};
+ formatJob={id,timer:setTimeout(fail,25000)};formatButtons();formatMessage(kind,"Formateando…","Formatting…");
+ w.onerror=fail;
+ w.onmessage=({data})=>{if(formatJob?.id!==id)return;if(data.type==="ready"){w.postMessage({type:"format",id,source});return;}if(data.type==="fatal"){fail();return;}if(data.type!=="formatted"||data.id!==id)return;
+  if(!finish())return;
+  if(stamp!==revision||file!==formatTarget(kind)||source!==formatValue(kind)){formatMessage(kind,"El editor cambió. No se modificó el código.","Editor changed. Source was not modified.");return;}
+  const r=data.output;if(r?.status!=="ok"||typeof r.source!=="string"||!r.source.trim()||moduleSize(r.source)>8192||!projectFits(kind,r.source)){formatMessage(kind,"Código no válido o fuera del límite. No se modificó.","Invalid source or limit exceeded. Source was not modified.");return;}
+  if(r.source===source){formatMessage(kind,"El código ya está formateado.","Source is already formatted.");return;}
+  setFormatted(kind,r.source);formatUndo[kind]={file,before:source,after:r.source,revision};formatButtons();formatMessage(kind,"Formato aplicado sin ejecutar.","Formatting applied without running.");
+ };
+}
+function undoFormatting(kind){const u=formatUndo[kind];if(!u||u.file!==formatTarget(kind)||u.revision!==revision||u.after!==formatValue(kind))return;formatUndo[kind]=null;setFormatted(kind,u.before);formatButtons();formatMessage(kind,"Formato deshecho.","Formatting undone.");}
+for(const kind of ["main","module"]){const suffix=kind==="main"?"Main":"Module";$("format"+suffix).addEventListener("click",()=>requestFormat(kind));$("undoFormat"+suffix).addEventListener("click",()=>undoFormatting(kind));}
+
+// Local project outline; canonical lexer runs in a separate WASM worker.
+let outlineJob=null,outlineSeq=0,outlineStamp=null;
+function outlineMessage(es,en){const e=$("projectOutlineState");e.hidden=false;e.dataset.es=es;e.dataset.en=en;text(e,es,en);}
+function clearOutline(){const results=$("projectOutlineResults");results.replaceChildren();results.hidden=true;outlineStamp=null;}
+function invalidateOutline(){if(outlineJob&&outlineJob.stamp!==revision){clearTimeout(outlineJob.timer);outlineJob.worker.terminate();outlineJob=null;$("projectOutline").disabled=false;clearOutline();outlineMessage("El proyecto cambió. Vuelve a buscar símbolos.","Project changed. List symbols again.");}else if(outlineStamp!==null&&outlineStamp!==revision){clearOutline();outlineMessage("El proyecto cambió. Vuelve a buscar símbolos.","Project changed. List symbols again.");}}
+function jumpOutline(item,stamp){
+ if(stamp!==revision)return;let source=item.file==="main.ebb"?code.value:modules.get(item.file);if(typeof source!=="string")return;
+ source=source.replace(/\r\n?/g,"\n");const rows=source.split("\n");if(item.line<1||item.line>rows.length)return;
+ let offset=0;for(let i=0;i<item.line-1;i++)offset+=rows[i].length+1;let row=rows[item.line-1];if(item.line===1&&row.startsWith("\uFEFF")){offset++;row=row.slice(1);}const chars=Array.from(row);if(item.column<1||item.column>chars.length)return;
+ for(let i=0;i<item.column-1;i++)offset+=chars[i].length;let target=code;if(item.file!=="main.ebb"){moduleActive=item.file;renderModules();diagnostic();target=moduleSource;}
+ if(target.value.slice(offset,offset+item.name.length)!==item.name)return;target.focus();target.setSelectionRange(offset,offset+item.name.length);target.scrollTop=Math.max(0,(item.line-2)*parseFloat(getComputedStyle(target).lineHeight));
+}
+function requestOutline(){
+ if(outlineJob)return;clearOutline();const stamp=revision,id=++outlineSeq;let w;
+ try{w=new Worker(new URL("worker.js",assetBase));}catch{outlineMessage("No se pudo iniciar el índice.","Could not start outline.");return;}
+ const finish=()=>{if(outlineJob?.id!==id)return false;clearTimeout(outlineJob.timer);w.terminate();outlineJob=null;$("projectOutline").disabled=false;return true;};
+ const fail=()=>{if(finish())outlineMessage("No se pudieron leer los símbolos.","Could not read symbols.");};
+ outlineJob={id,stamp,worker:w,timer:setTimeout(fail,25000)};$("projectOutline").disabled=true;outlineMessage("Buscando símbolos…","Listing symbols…");
+ const entry=code.value,files=JSON.stringify([...modules]);w.onerror=fail;w.onmessage=({data})=>{if(outlineJob?.id!==id)return;if(data.type==="ready"){w.postMessage({type:"outline",id,source:entry,modules:files});return;}if(data.type==="fatal"){fail();return;}if(data.type!=="outline"||data.id!==id)return;if(!finish()||stamp!==revision)return;
+ const r=data.output;if(r?.status!=="ok"||!Array.isArray(r.symbols)||r.symbols.length>100||!Array.isArray(r.skipped)){outlineMessage("Proyecto fuera de límites.","Project exceeds outline limits.");return;}
+ const list=$("projectOutlineResults");for(const item of r.symbols){if(typeof item.name!=="string"||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(item.name)||!Number.isInteger(item.line)||!Number.isInteger(item.column)||typeof item.file!=="string")continue;const li=document.createElement("li"),button=document.createElement("button");button.type="button";button.className="quiet";button.textContent=item.name+" · "+item.file+":"+item.line;button.addEventListener("click",()=>jumpOutline(item,stamp));li.append(button);list.append(li);}
+ outlineStamp=stamp;list.hidden=!list.children.length;const n=list.children.length+(r.truncated?"+":"");outlineMessage(n+" símbolos · "+r.skipped.length+" archivos omitidos",n+" symbols · "+r.skipped.length+" files skipped");
+ };
+}
+$("projectOutline").addEventListener("click",requestOutline);
+
+locale();loadExample();renderModules();result("ready");init();setupOffline();dataLabel();updateLink();formatButtons();
