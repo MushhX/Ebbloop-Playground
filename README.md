@@ -1,6 +1,6 @@
 # Ebbloop Playground — local development preview
 
-This is the public Ebbloop 0.6.8-alpha Playground. Try it at https://mushhx.github.io/Ebbloop-Playground/. The private interpreter source is not published here. The interface and worker run locally, without uploading source. Build on Windows (PowerShell 5.1 or later):
+This version is built from the current Ebbloop checkout. It is not the public 0.6.7-alpha site or a published release. The interface and worker run locally, without uploading source. Build on Windows (PowerShell 5.1 or later):
 
 ```powershell
 .\scripts\build-playground.ps1 -OutputDirectory "$env:TEMP\ebb-playground-preview" -Go "C:\path\to\go.exe"
@@ -8,7 +8,7 @@ cd "$env:TEMP\ebb-playground-preview"
 python -m http.server 8765 --bind 127.0.0.1
 ```
 
-Open `http://127.0.0.1:8765/`. Choose a fresh output directory. The script compiles the actual interpreter into WebAssembly with the matching `wasm_exec.js`, copies static sources and license notices and never publishes. Requires Go as specified in `go.mod` and its dependencies. The versioned public WASM binary is checked into this distribution repository.
+Open `http://127.0.0.1:8765/`. Choose a fresh output directory. The script compiles the actual interpreter into WebAssembly with the matching `wasm_exec.js`, copies static sources and license notices and never publishes. Requires Go as specified in `go.mod` and its dependencies. The binary is deliberately not checked into git.
 
 Syntax, type/name and runtime diagnostics display the original message with the actual one-based location when known. The bilingual jump button maps Unicode code-point coordinates to UTF-16 textarea offsets, including BOM and EOF. Host-only and unavailable local imports have distinct explanations; do not claim a location if none is present. Editing any source invalidates the displayed result and suppresses a late result from an earlier revision; the stop button terminates and reloads the actual worker. The native runner caps input at 8,192 bytes, output at 100 lines / 8,192 bytes, execution at 10,000 steps / 4,096 rows / 8 MiB and has a two-second evaluation deadline. The UI also enforces a five-second worker deadline and 25-second startup deadline. No host filesystem, database or state capabilities are exposed; explicitly selected data can be supplied as a local argument. On HTTPS or loopback, the service worker prepares a verified, versioned static cache. Once the offline status says available, reopening the exact start URL (or index.html) and starting a fresh worker can work without a connection, provided the browser retains Cache Storage. The first visit needs connectivity. No code, results, URL queries or external requests are cached. Different builds use distinct immutable asset directories; an update waits for existing Playground tabs to close before activating. An incomplete or digest-mismatched update never replaces the last complete cache; if that happens while the page is open, it reports that the old version remains available. On other origins or unsupported browsers, online execution remains available. Code and results are not saved automatically; only the chosen language is saved automatically. Explicit drafts can be saved and deleted. Tab leaves the textarea. Ctrl+Enter or Cmd+Enter runs the code.
 
@@ -16,7 +16,7 @@ Syntax, type/name and runtime diagnostics display the original message with the 
 
 `go test ./internal/playground -v` checks native error positions, no partial output, host/import rejection and the input limit. `go test ./...` and `go vet ./...` run the rest of the repository. The native fixture test accepts `EBB_PLAYGROUND_FIXTURE` pointing to an explicitly chosen JSON object of names and Ebbloop snippets for parity testing (test only). Compare those JSON outputs to the Web Worker using the same inputs.
 
-Español: versión pública 0.6.8-alpha con ejecución local. El botón «Ir a línea» selecciona la posición real de un error cuando existe. Los cambios de código descartan resultados obsoletos. Cuando aparece «Disponible sin conexión», puedes volver a abrir la URL de inicio y ejecutar el motor sin red mientras el navegador conserve la caché. El código y los resultados no se guardan automáticamente. Si hay una actualización, cierra las pestañas de Playground y vuelve a abrirlo.
+Español: vista local de desarrollo, aún no publicada. El botón «Ir a línea» selecciona la posición real de un error cuando existe. Los cambios de código descartan resultados obsoletos. Cuando aparece «Disponible sin conexión», puedes volver a abrir la URL de inicio y ejecutar el motor sin red mientras el navegador conserve la caché. El código y los resultados no se guardan automáticamente. Si hay una actualización, cierra las pestañas de Playground y vuelve a abrirlo.
 
 After a current result, the console shows the measured wall-clock response time (worker round trip, not pure interpreter performance). The explicit Save result button downloads JSON with the result, positions and response time; it does not include the full source or contact a service. Diagnostic text or printed output can nevertheless include user-supplied values. Saving is only offered for the current unmodified revision, not canceled or timed-out jobs.
 
@@ -112,3 +112,20 @@ over the network and does not execute programs or read selected data files.
 Local formatting: the Format buttons for main.ebb and the active module invoke the same bounded lexical formatter as the CLI in a dedicated WASM worker. Tokens, quoted text and comments remain unchanged; line endings normalize to LF. Formatting never evaluates source, and an immediate Undo is available until the project changes. Invalid or stale input is left untouched. Works in cached offline builds.
 
 Local project symbols: list named top-level declarations in main.ebb and local modules, jump to an exact identifier, and see how many files with lexical errors were skipped. The list is limited to 100 symbols, is invalidated on project edits and works offline via the same WASM lexer used by VS Code. No project execution or upload occurs.
+
+
+## 0.6.9 development lessons (local build)
+Use named arguments to calculate an invoice, atomic typed channel batches
+to receive FIFO data without mutating earlier snapshots, or exact rational
+frame conversion for 30000/1001 fps. The local examples and practice
+challenges run the actual interpreter compiled to WASM. They never add a
+network, process, package or filesystem permission. The examples and
+challenges are translated into Spanish/English; explicit load and run
+remain separate. No public deployment is implied.
+
+The subsequent local lessons cover exact integer fraction reduction,
+trailing-window counts and heterogeneous mutual function groups. The
+static website adds three examples and three edit-and-run challenges;
+Studio provides eleven guided runnable examples in total. In a browser
+that fails the capability gate, unsupported lesson/format/project controls
+are disabled while editing and exact source download remain available.
